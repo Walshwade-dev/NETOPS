@@ -11,6 +11,7 @@ from .models.event import Event
 from .models.access_schedule import AccessSchedule
 from .models.endpoint_update import EndpointUpdate
 from .models.patch_job import PatchJob
+from .models.incident_triage import IncidentTriageReport
 
 from .api.devices import router as devices_router
 from .api.events import router as events_router
@@ -21,6 +22,7 @@ from .api.endpoint_updates import router as endpoint_updates_router
 from .api.cisco import router as cisco_router
 from .api.sophos import router as sophos_router
 from .api.simulation import router as simulation_router
+from .api.triage import router as triage_router
 
 from .services.websocket_manager import manager
 from .services.schedule_enforcement import schedule_enforcement_loop
@@ -78,6 +80,7 @@ app.include_router(endpoint_updates_router)
 app.include_router(cisco_router)
 app.include_router(sophos_router)
 app.include_router(simulation_router)
+app.include_router(triage_router)
 
 
 # ---------------------------------------------------------

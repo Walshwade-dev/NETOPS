@@ -76,16 +76,37 @@ OUI_VENDOR_MAP: dict[str, str] = {
     "B8:27:EB": "Raspberry Pi Foundation",
     "DC:A6:32": "Raspberry Pi Trading",
     "E4:5F:01": "Raspberry Pi Trading",
-    # HP / Printers / Dell / Sophos
+    # HP / Printers / Kyocera / Dell / Lenovo / Sophos
     "00:14:38": "Hewlett Packard",
     "3C:D9:2B": "Hewlett Packard",
+    "D4:F5:EF": "Hewlett Packard Enterprise (HPE Server)",
+    "00:17:C8": "Kyocera Document Solutions",
+    "D4:F0:C9": "Kyocera Document Solutions",
+    "00:C0:EE": "Kyocera Document Solutions",
     "F8:B1:56": "Dell Inc.",
+    "74:FE:CE": "Dell / Corporate Workstation",
+    "1C:69:7A": "EliteGroup / Intel Corporate PC",
+    "88:AE:DD": "Intel Corporate Workstation",
+    "E8:6A:64": "Lenovo / Ethernet Adapter",
     "00:1A:8C": "Sophos Ltd",
-    # Hikvision / Dahua CCTV
-    "44:19:B6": "Hikvision Digital",
-    "C0:56:E3": "Hikvision Digital",
+    "C8:4F:86": "Sophos XGS Firewall Appliance",
+    "00:17:61": "Cisco / Network Appliance",
+    # Hikvision / Dahua / Vivotek CCTV
+    "04:03:12": "Hikvision Digital Technology",
+    "3C:1B:F8": "Hikvision Digital Technology",
+    "E8:A0:ED": "Hikvision Digital Technology",
+    "DC:07:F8": "Hikvision Digital Technology",
+    "FC:9F:FD": "Hikvision Digital Technology",
+    "58:50:ED": "Hikvision Digital Technology",
+    "44:19:B6": "Hikvision Digital Technology",
+    "C0:56:E3": "Hikvision Digital Technology",
+    "BC:AD:28": "Hikvision Digital Technology",
+    "4C:BD:8F": "Hikvision Digital Technology",
+    "28:57:BE": "Hikvision Digital Technology",
+    "00:02:D1": "Hikvision / Vivotek IP Camera",
     "3C:EF:8C": "Dahua Technology",
     # Virtualization
+    "00:15:5D": "Microsoft Hyper-V Virtual Machine",
     "00:05:69": "VMware Inc",
     "00:0C:29": "VMware Inc",
     "00:50:56": "VMware Inc",
@@ -359,6 +380,167 @@ def probe_host_services(
     }
 
 
+def query_netbios_name(ip_address: str, timeout: float = 1.2) -> str | None:
+    """
+    Query UDP :137 NetBIOS Name Service (NBNS) via `nmblookup -A <ip>` to
+    discover Windows workstation/server names and Kyocera printer NetBIOS names.
+    """
+    if not ip_address or not shutil.which("nmblookup"):
+        return None
+    try:
+        res = subprocess.run(
+            ["nmblookup", "-A", ip_address],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        for line in res.stdout.splitlines():
+            if "<00>" in line and "GROUP" not in line and not line.strip().startswith("Looking"):
+                parts = line.strip().split()
+                if parts:
+                    candidate = parts[0].strip()
+                    if candidate and not candidate.startswith("<"):
+                        return candidate
+    except Exception:
+        pass
+    return None
+
+
+def resolve_lan_hostname_and_model(
+    ip_address: str | None,
+    mac_address: str | None = None,
+    vendor: str | None = None,
+    open_ports: list[dict] | None = None,
+    existing_hostname: str | None = None,
+    gateway_ip: str | None = None,
+) -> tuple[str | None, str | None]:
+    """
+    Intelligently resolve a human-readable device hostname and hardware vendor
+    from:
+      1. Reverse DNS / NetBIOS Name Service (`nmblookup -A`)
+      2. FTP / HTTP / RTSP service banners (e.g., Kyocera ECOSYS M3145idn / MA3500cix)
+      3. IEEE OUI vendor + open port signatures (e.g., Hikvision IP CCTV cameras on :554,
+         Sophos XGS Firewall on :4444)
+    Returns (resolved_hostname, resolved_vendor).
+    """
+    mac_norm = (mac_address or "").upper().strip()
+    mac_prefix = mac_norm[:8] if len(mac_norm) >= 8 else ""
+    last_octet = ip_address.split(".")[-1].zfill(3) if ip_address and "." in ip_address else "000"
+
+    resolved_vendor = vendor or lookup_mac_vendor(
+        mac_address=mac_norm,
+        hostname=existing_hostname,
+        ip_address=ip_address,
+        gateway_ip=gateway_ip,
+    )
+
+    # Check if existing_hostname is missing or a generic placeholder
+    def _is_generic_hostname(name: str | None) -> bool:
+        if not name:
+            return True
+        low = name.strip().lower()
+        return (
+            low in ("", ".", "_gateway", "unknown", "unknown device", "localhost")
+            or low.startswith("lan-device-")
+            or low == (ip_address or "").lower()
+        )
+
+    clean_existing = None if _is_generic_hostname(existing_hostname) else existing_hostname.strip()
+
+    ports_list = open_ports or []
+    port_numbers = {p.get("port") for p in ports_list if isinstance(p, dict)}
+    banners_text = " | ".join(
+        str(p.get("banner") or "") for p in ports_list if isinstance(p, dict) and p.get("banner")
+    )
+    banners_lower = banners_text.lower()
+    vendor_lower = (resolved_vendor or "").lower()
+
+    # 1. Kyocera Document Solutions Printers (ECOSYS / TASKalfa / KM-MFP)
+    is_kyocera = (
+        mac_prefix in ("00:17:C8", "D4:F0:C9", "00:C0:EE")
+        or "kyocera" in vendor_lower
+        or "ecosys" in banners_lower
+        or "km-mfp" in banners_lower
+        or (9100 in port_numbers and ("ecosys" in banners_lower or "km" in (clean_existing or "").lower()))
+    )
+    if is_kyocera:
+        resolved_vendor = "Kyocera Document Solutions"
+        # Extract exact model from FTP banner e.g. "220 ECOSYS M3145idn FTP server"
+        model_match = re.search(r"(ECOSYS\s+[A-Za-z0-9-]+|TASKalfa\s+[A-Za-z0-9-]+)", banners_text, re.IGNORECASE)
+        model_name = model_match.group(1) if model_match else "ECOSYS MFP"
+        nb_name = clean_existing
+        if not nb_name or "kyocera" in nb_name.lower():
+            nb_name = query_netbios_name(ip_address, timeout=1.0) if ip_address else None
+        if nb_name and "kyocera" not in nb_name.lower():
+            return f"Kyocera {model_name} ({nb_name})", resolved_vendor
+        return f"Kyocera {model_name} (PRN-{last_octet})", resolved_vendor
+
+    # 2. Hikvision & Vivotek IP CCTV Cameras
+    is_hikvision_cam = (
+        mac_prefix in (
+            "04:03:12",
+            "3C:1B:F8",
+            "E8:A0:ED",
+            "DC:07:F8",
+            "FC:9F:FD",
+            "58:50:ED",
+            "44:19:B6",
+            "C0:56:E3",
+            "BC:AD:28",
+            "4C:BD:8F",
+            "28:57:BE",
+            "00:02:D1",
+        )
+        or "hikvision" in vendor_lower
+        or "vivotek" in vendor_lower
+        or "network-camera" in banners_lower
+        or (554 in port_numbers and 9100 not in port_numbers and 445 not in port_numbers and 139 not in port_numbers)
+    )
+    if is_hikvision_cam:
+        if mac_prefix == "00:02:D1":
+            resolved_vendor = "Hikvision / Vivotek IP Camera"
+        elif not resolved_vendor or "unlisted" in vendor_lower:
+            resolved_vendor = "Hikvision Digital Technology"
+        if clean_existing and not clean_existing.upper().startswith("HIKVISION-"):
+            return f"Hikvision-IPCam-{last_octet} ({clean_existing})", resolved_vendor
+        return f"Hikvision-IPCam-{last_octet}", resolved_vendor
+
+    # 3. Default Gateway / Sophos XGS Firewall
+    if (gateway_ip and ip_address == gateway_ip) or 4444 in port_numbers or mac_prefix == "C8:4F:86":
+        if 4444 in port_numbers or mac_prefix in ("C8:4F:86", "00:1A:8C") or "sophos" in vendor_lower:
+            resolved_vendor = "Sophos XGS Firewall Appliance"
+            return clean_existing or f"Sophos-XGS-Gateway-{last_octet}", resolved_vendor
+        return clean_existing or f"LAN-Gateway-{last_octet}", resolved_vendor or "Enterprise Gateway Router"
+
+    # 4. Workstations, Servers & Network Appliances — try NetBIOS if hostname is missing
+    if not clean_existing and ip_address:
+        if (
+            139 in port_numbers
+            or 445 in port_numbers
+            or 135 in port_numbers
+            or mac_prefix in ("1C:69:7A", "D4:F5:EF", "00:15:5D", "74:FE:CE", "88:AE:DD")
+        ):
+            nb_host = query_netbios_name(ip_address, timeout=1.0)
+            if nb_host:
+                clean_existing = nb_host
+
+    if clean_existing:
+        return clean_existing, resolved_vendor
+
+    # 5. Meaningful vendor-derived fallback hostname when NetBIOS/DNS is disabled
+    if mac_prefix == "00:15:5D":
+        return f"HyperV-VM-{last_octet}", resolved_vendor
+    if mac_prefix == "D4:F5:EF":
+        return f"HPE-Server-{last_octet}", resolved_vendor
+    if mac_prefix in ("88:AE:DD", "1C:69:7A", "74:FE:CE"):
+        return f"Workstation-PC-{last_octet}", resolved_vendor
+    if mac_prefix == "00:17:61":
+        return f"Cisco-Appliance-{last_octet}", resolved_vendor
+
+    return None, resolved_vendor
+
+
 def analyze_mac_bits(mac_address: str | None, hostname: str | None = None, ip_address: str | None = None) -> dict:
     """
     Break down a 48-bit IEEE 802 MAC address into OUI prefix, NIC serial,
@@ -503,11 +685,24 @@ def inspect_host_exhaustive(
         ports_to_probe.pop(22, None)
     service_intel = probe_host_services(ip_address, ports=ports_to_probe, timeout=0.25)
 
+    resolved_host, resolved_vendor = resolve_lan_hostname_and_model(
+        ip_address=ip_address,
+        mac_address=resolved_mac,
+        vendor=mac_analysis.get("vendor") if mac_analysis.get("vendor") != "Unlisted IEEE Vendor" else None,
+        open_ports=service_intel["open_ports"],
+        existing_hostname=hostname or l3_info.get("reverse_dns"),
+        gateway_ip=get_default_gateway_ip(),
+    )
+    if resolved_vendor and mac_analysis.get("vendor") in ("Unlisted IEEE Vendor", "Unknown"):
+        mac_analysis["vendor"] = resolved_vendor
+    final_hostname = resolved_host or hostname or l3_info.get("reverse_dns") or "Unknown Host"
+
     best_rtt = service_intel["latency_ms"] if service_intel["latency_ms"] is not None else l3_info["icmp_rtt_ms"]
     risks = [p for p in service_intel["open_ports"] if p.get("risk")]
 
     terminal_lines = [
         f"$ netops-inspect --deep --target {ip_address} --mac {mac_address or 'auto'}",
+        f"[HOST]     Identity: {final_hostname} | Vendor: {mac_analysis['vendor']}",
         f"[L2:MAC]   Address: {mac_analysis['mac_address']} | OUI: {mac_analysis['oui_prefix']} ({mac_analysis['vendor']}) | NIC Serial: {mac_analysis['nic_serial']}",
         f"[L2:IEEE]  Octet-0: {mac_analysis['first_octet_hex']} ({mac_analysis['first_octet_binary']}) | U/L Bit: {mac_analysis['ul_bit']}",
         f"[L2:ARP]   Kernel Neighbor State: {l3_info['arp_state']}",
@@ -524,7 +719,7 @@ def inspect_host_exhaustive(
 
     return {
         "ip_address": ip_address,
-        "hostname": hostname or l3_info["reverse_dns"] or "Unknown Host",
+        "hostname": final_hostname,
         "reverse_dns": l3_info["reverse_dns"],
         "mac_analysis": mac_analysis,
         "layer3": l3_info,

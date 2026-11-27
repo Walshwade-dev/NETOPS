@@ -68,6 +68,17 @@ def get_detected_network():
     }
 
 
+@router.get("/local-subnets")
+def get_local_subnets_endpoint():
+    """
+    Enumerate all active network interfaces and IPv4 subnets on this host
+    (e.g. `eno1` wired Ethernet, `wlp1s0` wireless LAN).
+    """
+    from ..services.device_diagnostics import get_local_subnets
+
+    return get_local_subnets()
+
+
 @router.post("/security-audit")
 def run_security_audit_endpoint(
     db: Session = Depends(get_db),

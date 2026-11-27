@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -860,5 +861,94 @@ def delete_device(
         "ip_address": ip_addr,
         "mac_address": mac_addr,
     }
+
+
+class TroubleshootFixRequest(BaseModel):
+    action: str
+    new_ip: str | None = None
+
+
+class BulkDeleteRequest(BaseModel):
+    device_ids: list[int]
+
+
+@router.post("/bulk-delete")
+def bulk_delete_devices(
+    payload: BulkDeleteRequest,
+    db: Session = Depends(get_db),
+):
+    from ..services.device_diagnostics import create_event
+
+    deleted_ids = []
+    for dev_id in payload.device_ids:
+        device = db.get(Device, dev_id)
+        if device is not None:
+            deleted_ids.append(dev_id)
+            db.delete(device)
+    db.commit()
+    return {
+        "status": "deleted",
+        "deleted_count": len(deleted_ids),
+        "deleted_ids": deleted_ids,
+    }
+
+
+@router.post("/{device_id}/troubleshoot")
+def troubleshoot_device_endpoint(
+    device_id: int,
+    db: Session = Depends(get_db),
+):
+    from ..services.device_diagnostics import run_device_troubleshoot
+
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return run_device_troubleshoot(device, db)
+
+
+@router.post("/{device_id}/troubleshoot/apply-fix")
+def troubleshoot_apply_fix_endpoint(
+    device_id: int,
+    payload: TroubleshootFixRequest,
+    db: Session = Depends(get_db),
+):
+    from ..services.device_diagnostics import apply_troubleshoot_fix
+
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        return apply_troubleshoot_fix(device, payload.action, payload.new_ip, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{device_id}/vulnerabilities")
+def get_device_vulnerabilities_endpoint(
+    device_id: int,
+    db: Session = Depends(get_db),
+):
+    from ..services.device_diagnostics import scan_device_vulnerabilities
+
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    return scan_device_vulnerabilities(device, live_probe=False)
+
+
+@router.post("/{device_id}/scan-cve")
+def scan_device_cve_endpoint(
+    device_id: int,
+    db: Session = Depends(get_db),
+):
+    from ..services.device_diagnostics import scan_device_vulnerabilities
+
+    device = db.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    report = scan_device_vulnerabilities(device, live_probe=True)
+    db.commit()
+    return report
+
 
 

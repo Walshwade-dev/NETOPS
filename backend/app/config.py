@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     sophos_password: str = ""
     sophos_verify_tls: bool = True
 
+    # OPS-201 Autonomous Incident Triager & NET-101 Stdio MCP Sensor
+    ops201_lab_dir: str = "/home/wadeace/Projects/ai-engineer-core/labs/ops-201"
+    net101_server_path: str = "/home/wadeace/Projects/ai-engineer-core/labs/net-101/server.py"
+    ops201_mcp_timeout_seconds: float = 10.0
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

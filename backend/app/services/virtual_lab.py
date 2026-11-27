@@ -14,6 +14,7 @@ import asyncio
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..database import SessionLocal
 from ..models.device import Device
 from .event_service import create_event
 
@@ -218,7 +219,59 @@ VIRTUAL_APPLIANCES = [
 _active_lab_servers: list[asyncio.AbstractServer] = []
 
 
-def _make_service_handler(svc: dict):
+def _build_dynamic_http_metadata(app_ip: str, svc: dict) -> tuple[str, str]:
+    """
+    Dynamically query SQLite when the Virtual Cisco Switch (127.0.2.2:8080) or
+    Virtual Sophos XGS Firewall (127.0.2.10:4444) is probed so live VLAN changes
+    and Quarantine enforcement updates are reflected in real socket banners.
+    """
+    title = svc.get("title", "NETOPS Virtual Appliance")
+    body = svc.get("body", "")
+    if app_ip not in ("127.0.2.2", "127.0.2.10"):
+        return title, body
+
+    db = SessionLocal()
+    try:
+        online_devs = db.scalars(
+            select(Device).where(Device.status == "online")
+        ).all()
+        if app_ip == "127.0.2.2":
+            port_summaries = []
+            for d in online_devs:
+                if d.switch_port and "Gi" in d.switch_port:
+                    port_summaries.append(
+                        f"{d.switch_port}=VLAN{d.vlan_id or 90}({d.hostname or d.ip_address})"
+                    )
+            ports_str = ", ".join(port_summaries) if port_summaries else "Gi1/0/1..24 Active"
+            title = f"Cisco Catalyst 2960-X — Live 802.1Q CAM Table ({len(port_summaries)} Ports)"
+            body = f"Active Switchports: {ports_str}"
+        elif app_ip == "127.0.2.10":
+            quarantined = [
+                f"{d.hostname or 'Host'}({d.ip_address})"
+                for d in online_devs
+                if d.enforcement_status != "allowed"
+            ]
+            allowed = [
+                f"{d.hostname or 'Host'}({d.ip_address})"
+                for d in online_devs
+                if d.enforcement_status == "allowed"
+            ]
+            title = (
+                f"Sophos XGS 2100 Admin API — NETOPS_Quarantine_Block "
+                f"({len(quarantined)} Isolated / {len(allowed)} Allowed)"
+            )
+            body = (
+                f"Quarantined Drop List: {', '.join(quarantined) or 'None'} | "
+                f"WAN Permitted: {', '.join(allowed) or 'None'}"
+            )
+    except Exception:
+        pass
+    finally:
+        db.close()
+    return title, body
+
+
+def _make_service_handler(app_ip: str, svc: dict):
     async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
             if svc.get("proto") == "http":
@@ -226,9 +279,8 @@ def _make_service_handler(svc: dict):
                     await asyncio.wait_for(reader.read(512), timeout=0.25)
                 except Exception:
                     pass
-                title = svc.get("title", "NETOPS Virtual Appliance")
+                title, body_txt = _build_dynamic_http_metadata(app_ip, svc)
                 server_hdr = svc.get("server", "NETOPS-Virtual-Appliance/1.0")
-                body_txt = svc.get("body", "")
                 html = f"<html><head><title>{title}</title></head><body><h1>{title}</h1><p>{body_txt}</p></body></html>"
                 payload = (
                     f"HTTP/1.1 200 OK\r\n"
@@ -272,7 +324,7 @@ async def start_virtual_lab_daemons() -> list[str]:
             port = svc["port"]
             try:
                 srv = await asyncio.start_server(
-                    _make_service_handler(svc),
+                    _make_service_handler(ip, svc),
                     host=ip,
                     port=port,
                 )

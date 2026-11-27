@@ -124,7 +124,7 @@ def probe_remote_network_host(ip: str, vendor: str | None = None, hostname: str 
     resolved_hostname = hostname
 
     # Common discovery ports to test
-    ports_to_check = [445, 135, 139, 5985, 22, 80, 443]
+    ports_to_check = [445, 135, 139, 5985, 22, 80, 443, 554, 9100]
     open_ports = []
 
     for port in ports_to_check:
@@ -160,8 +160,27 @@ def probe_remote_network_host(ip: str, vendor: str | None = None, hostname: str 
     vendor_str = (vendor or "").lower()
     host_str = (resolved_hostname or "").lower()
 
-    # Fingerprint Windows vs Linux
+    # Check dedicated appliances (Printers & CCTV) BEFORE SMB/Windows check
+    # because Kyocera MFP printers run Samba (:445) for scan-to-SMB!
     if (
+        9100 in open_ports
+        or "kyocera" in vendor_str
+        or "kyocera" in host_str
+        or "ecosys" in host_str
+        or "printer" in vendor_str
+    ):
+        detected_os = "Kyocera MFP Firmware"
+        os_version = "KM-MFP"
+    elif (
+        554 in open_ports
+        or "hikvision" in vendor_str
+        or "hikvision" in host_str
+        or "vivotek" in vendor_str
+        or "ipcam" in host_str
+    ):
+        detected_os = "Hikvision Embedded Linux"
+        os_version = "RTSP Firmware"
+    elif (
         445 in open_ports
         or 135 in open_ports
         or 5985 in open_ports
@@ -236,6 +255,20 @@ def assess_and_record_device_updates(
         os_version = local_info["os_version"]
         architecture = local_info["architecture"]
         hostname = device.hostname or platform.node()
+    elif device.device_type == "printer":
+        update_status = "up_to_date"
+        pending_updates = 0
+        operating_system = "Kyocera MFP Firmware"
+        os_version = "KM-MFP"
+        architecture = "Embedded"
+        hostname = device.hostname or f"Kyocera-Printer-{device.id}"
+    elif device.device_type == "cctv":
+        update_status = "up_to_date"
+        pending_updates = 0
+        operating_system = "Hikvision Embedded Linux"
+        os_version = "RTSP Firmware"
+        architecture = "ARM"
+        hostname = device.hostname or f"Hikvision-IPCam-{device.id}"
     elif existing_update is not None:
         # Machine was previously registered or reported
         update_status = existing_update.update_status

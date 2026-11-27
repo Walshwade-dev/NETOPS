@@ -21,6 +21,7 @@ from .lan_intelligence import (
     get_default_gateway_ip,
     lookup_mac_vendor,
     probe_host_services,
+    resolve_lan_hostname_and_model,
 )
 from .vlan_policy import get_vlan_for_device_type
 
@@ -452,11 +453,13 @@ def _pure_python_subnet_probe(parsed_network: ipaddress.IPv4Network) -> dict[str
 
     # Resolve hostnames, vendor OUI/LAA, and open TCP services for any responder in the ARP table
     gateway_ip = get_default_gateway_ip()
-    for neighbor in get_neighbor_devices():
+    neighbors = get_neighbor_devices()
+
+    def _enrich_neighbor(neighbor: dict) -> tuple[str, dict] | None:
         ip_str = neighbor.get("ip_address")
         mac_str = neighbor.get("mac_address")
         if not ip_str:
-            continue
+            return None
         hostname = None
         try:
             host_info = socket.gethostbyaddr(ip_str)
@@ -465,18 +468,20 @@ def _pure_python_subnet_probe(parsed_network: ipaddress.IPv4Network) -> dict[str
         except Exception:
             pass
 
-        vendor = lookup_mac_vendor(
-            mac_address=mac_str,
-            hostname=hostname,
+        svc_intel = probe_host_services(ip_str)
+        hostname, vendor = resolve_lan_hostname_and_model(
             ip_address=ip_str,
+            mac_address=mac_str,
+            vendor=None,
+            open_ports=svc_intel["open_ports"],
+            existing_hostname=hostname,
             gateway_ip=gateway_ip,
         )
-        svc_intel = probe_host_services(ip_str)
         role_tag = "Gateway Router" if (gateway_ip and ip_str == gateway_ip) else "LAN Host"
         rtt_str = f"{svc_intel['latency_ms']}ms" if svc_intel.get("latency_ms") is not None else "n/a"
         notes_str = f"[LAN-INTEL] Role: {role_tag} | RTT: {rtt_str} | Services: {svc_intel['services_summary']}"
 
-        resolved_by_ip[ip_str] = {
+        return ip_str, {
             "hostname": hostname,
             "vendor": vendor,
             "notes": notes_str,
@@ -484,7 +489,74 @@ def _pure_python_subnet_probe(parsed_network: ipaddress.IPv4Network) -> dict[str
             "latency_ms": svc_intel["latency_ms"],
         }
 
+    if neighbors:
+        with ThreadPoolExecutor(max_workers=min(16, len(neighbors))) as pool:
+            for item in pool.map(_enrich_neighbor, neighbors):
+                if item is not None:
+                    resolved_by_ip[item[0]] = item[1]
+
     return resolved_by_ip
+
+
+def _enrich_discovered_lan_hosts(
+    discovered_by_mac: dict[str, dict],
+    local_ip: str | None,
+    local_mac: str | None,
+) -> None:
+    """
+    Concurrently probe TCP services, grab FTP/HTTP/RTSP banners, query NetBIOS,
+    and classify Kyocera printers, Hikvision CCTV cameras, and workstations
+    when Nmap host discovery (`nmap -sn`) was used.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    gateway_ip = get_default_gateway_ip()
+    entries = list(discovered_by_mac.values())
+    if not entries:
+        return
+
+    def _enrich_entry(entry: dict) -> None:
+        ip_str = entry.get("ip_address")
+        mac_str = entry.get("mac_address")
+        if not ip_str:
+            return
+
+        if ip_str == local_ip and mac_str == local_mac:
+            hw_vendor = lookup_mac_vendor(mac_address=mac_str)
+            entry["hostname"] = entry.get("hostname") or socket.gethostname()
+            entry["vendor"] = f"Local Machine ({hw_vendor})" if hw_vendor else "Local Machine"
+            entry["notes"] = "[LAN-INTEL] Role: NETOPS Sensor Host | Canary Trap: TCP :8899 Active"
+            entry["device_type"] = "computer"
+            return
+
+        svc_intel = probe_host_services(ip_str)
+        resolved_host, resolved_vendor = resolve_lan_hostname_and_model(
+            ip_address=ip_str,
+            mac_address=mac_str,
+            vendor=entry.get("vendor"),
+            open_ports=svc_intel["open_ports"],
+            existing_hostname=entry.get("hostname"),
+            gateway_ip=gateway_ip,
+        )
+        if resolved_host:
+            entry["hostname"] = resolved_host
+        if resolved_vendor:
+            entry["vendor"] = resolved_vendor
+
+        role_tag = "Gateway Router" if (gateway_ip and ip_str == gateway_ip) else "LAN Host"
+        rtt_str = f"{svc_intel['latency_ms']}ms" if svc_intel.get("latency_ms") is not None else "n/a"
+        entry["notes"] = (
+            f"[LAN-INTEL] Role: {role_tag} | RTT: {rtt_str} | Services: {svc_intel['services_summary']}"
+        )
+        entry["device_type"] = classify_device(
+            hostname=entry.get("hostname"),
+            vendor=entry.get("vendor"),
+            mac_address=mac_str,
+            notes=entry.get("notes"),
+        )
+
+    with ThreadPoolExecutor(max_workers=min(16, len(entries))) as pool:
+        list(pool.map(_enrich_entry, entries))
 
 
 def discover_devices(network: str):
@@ -527,6 +599,7 @@ def discover_devices(network: str):
 
     discovered_by_mac: dict[str, dict] = {}
     nmap_hosts_by_ip: dict[str, dict] = {}
+    nmap_used = False
 
     try:
         result = subprocess.run(
@@ -537,6 +610,7 @@ def discover_devices(network: str):
             timeout=60,
         )
         root = ET.fromstring(result.stdout)
+        nmap_used = True
 
         # ---------------------------------------------------------
         # Process Nmap results
@@ -666,9 +740,60 @@ def discover_devices(network: str):
                 hostname=neighbor.get("hostname"),
                 vendor=neighbor.get("vendor"),
                 mac_address=mac_address,
+                notes=neighbor.get("notes"),
             )
 
         discovered_by_mac[mac_address] = neighbor
+
+    # When Nmap (-sn) was used, enrich all discovered hosts with deep service banners,
+    # NetBIOS names, Kyocera printer models, and Hikvision camera identifiers.
+    if nmap_used and discovered_by_mac:
+        _enrich_discovered_lan_hosts(discovered_by_mac, local_ip, local_mac)
+
+    # ---------------------------------------------------------
+    # Enrich / Discover multi-VLAN hosts from Managed Cisco Switch CAM table
+    # (when CISCO_HOST, CISCO_USERNAME, CISCO_PASSWORD are configured)
+    # ---------------------------------------------------------
+    cisco_host = os.environ.get("CISCO_HOST", "").strip()
+    cisco_user = os.environ.get("CISCO_USERNAME", "").strip()
+    cisco_pass = os.environ.get("CISCO_PASSWORD", "").strip()
+    if cisco_host and cisco_user and cisco_pass:
+        try:
+            from .cisco_Readonly import get_mac_address_table
+
+            cam_entries = get_mac_address_table()
+            for entry in cam_entries:
+                cam_mac = normalize_mac(entry.get("mac_address"))
+                if not cam_mac:
+                    continue
+                sw_port = entry.get("interface")
+                sw_vlan = entry.get("vlan")
+                if cam_mac in discovered_by_mac:
+                    discovered_by_mac[cam_mac]["switch_name"] = f"Cisco-{cisco_host}"
+                    if sw_port:
+                        discovered_by_mac[cam_mac]["switch_port"] = sw_port
+                    if sw_vlan:
+                        discovered_by_mac[cam_mac]["vlan_id"] = int(sw_vlan)
+                else:
+                    vendor_str = lookup_mac_vendor(mac_address=cam_mac)
+                    dev_type = classify_device(
+                        hostname=None,
+                        vendor=vendor_str,
+                        mac_address=cam_mac,
+                    )
+                    discovered_by_mac[cam_mac] = {
+                        "ip_address": None,
+                        "mac_address": cam_mac,
+                        "hostname": None,
+                        "vendor": vendor_str,
+                        "device_type": dev_type,
+                        "switch_name": f"Cisco-{cisco_host}",
+                        "switch_port": sw_port,
+                        "vlan_id": int(sw_vlan) if sw_vlan else get_vlan_for_device_type(dev_type),
+                        "notes": f"[SWITCH-CAM] Discovered on Cisco {cisco_host} port {sw_port} (VLAN {sw_vlan})",
+                    }
+        except Exception:
+            pass
 
     return list(discovered_by_mac.values())
 
@@ -731,15 +856,32 @@ def save_discovered_devices(
         notes = discovered.get("notes")
 
         if existing_device:
-            if not hostname:
+            existing_host = (existing_device.hostname or "").strip()
+            is_generic_existing = (
+                not existing_host
+                or existing_host.lower() in (".", "_gateway", "unknown", "unknown device")
+                or existing_host.upper().startswith("LAN-DEVICE-")
+            )
+            if not hostname and not is_generic_existing:
                 hostname = existing_device.hostname
-            if not vendor:
+            if not vendor and existing_device.vendor:
                 vendor = existing_device.vendor
+            if not notes and existing_device.notes:
+                notes = existing_device.notes
 
         detected_type = classify_device(
             hostname=hostname,
             vendor=vendor,
             mac_address=mac_address,
+            notes=notes,
+        )
+
+        iface_name = get_active_interface() or "wlp1s0"
+        gw_addr = get_default_gateway_ip() or "LAN-GW"
+        medium_label = (
+            "802.3 Ethernet LAN"
+            if iface_name.startswith(("en", "eth"))
+            else "802.11 WLAN"
         )
 
         if existing_device:
@@ -756,9 +898,9 @@ def save_discovered_devices(
 
             existing_type = existing_device.device_type
 
-            if detected_type != "unknown" and existing_type in (
-                None,
-                "unknown",
+            if detected_type != "unknown" and (
+                existing_type in (None, "unknown")
+                or (detected_type in ("printer", "cctv") and existing_type == "computer")
             ):
                 existing_device.device_type = detected_type
                 existing_device.vlan_id = get_vlan_for_device_type(
@@ -771,7 +913,8 @@ def save_discovered_devices(
                     "device_classification",
                     (
                         f"Device classified as {detected_type}: "
-                        f"{existing_device.ip_address} ({existing_device.mac_address})"
+                        f"{existing_device.hostname or existing_device.ip_address} "
+                        f"({existing_device.ip_address} • {existing_device.mac_address})"
                     ),
                     existing_device.id,
                 )
@@ -840,15 +983,22 @@ def save_discovered_devices(
                     ),
                     existing_device.id,
                 )
-            iface_name = get_active_interface() or "wlp1s0"
-            gw_addr = get_default_gateway_ip() or "LAN-GW"
-            if not existing_device.switch_name:
+            if discovered.get("switch_name"):
+                existing_device.switch_name = discovered["switch_name"]
+            elif not existing_device.switch_name or existing_device.switch_name.startswith("GW-"):
                 existing_device.switch_name = f"GW-{gw_addr}"
-            if not existing_device.switch_port:
+            if discovered.get("switch_port"):
+                existing_device.switch_port = discovered["switch_port"]
+            elif (
+                not existing_device.switch_port
+                or "(802.11 WLAN)" in existing_device.switch_port
+                or "(802.3 Ethernet LAN)" in existing_device.switch_port
+                or "(Gateway Uplink)" in existing_device.switch_port
+            ):
                 existing_device.switch_port = (
                     f"{iface_name} (Gateway Uplink)"
                     if existing_device.ip_address == gw_addr
-                    else f"{iface_name} (802.11 WLAN)"
+                    else f"{iface_name} ({medium_label})"
                 )
             saved_devices.append(existing_device)
 
@@ -856,8 +1006,6 @@ def save_discovered_devices(
             device_type = (
                 None if detected_type == "unknown" else detected_type
             )
-            iface_name = get_active_interface() or "wlp1s0"
-            gw_addr = get_default_gateway_ip() or "LAN-GW"
             ip_val = discovered.get("ip_address")
 
             new_device = Device(
@@ -870,12 +1018,12 @@ def save_discovered_devices(
                 classification_status="normal",
                 status="online",
                 approval_status="pending",
-                vlan_id=get_vlan_for_device_type(detected_type),
-                switch_name=f"GW-{gw_addr}",
-                switch_port=(
+                vlan_id=discovered.get("vlan_id") or get_vlan_for_device_type(detected_type),
+                switch_name=discovered.get("switch_name") or f"GW-{gw_addr}",
+                switch_port=discovered.get("switch_port") or (
                     f"{iface_name} (Gateway Uplink)"
                     if ip_val == gw_addr
-                    else f"{iface_name} (802.11 WLAN)"
+                    else f"{iface_name} ({medium_label})"
                 ),
             )
 
@@ -884,12 +1032,14 @@ def save_discovered_devices(
 
             saved_devices.append(new_device)
 
+            host_label = f" — {new_device.hostname}" if new_device.hostname else ""
+            vendor_label = f" [{new_device.vendor}]" if new_device.vendor else ""
             create_event(
                 db,
                 "new_device",
                 (
                     f"New device discovered: "
-                    f"{new_device.ip_address} ({new_device.mac_address})"
+                    f"{new_device.ip_address} ({new_device.mac_address}){host_label}{vendor_label}"
                 ),
                 new_device.id,
             )
@@ -900,7 +1050,7 @@ def save_discovered_devices(
                     "device_classification",
                     (
                         f"New device classified as {detected_type}: "
-                        f"{new_device.ip_address} ({new_device.mac_address})"
+                        f"{new_device.ip_address} ({new_device.mac_address}){host_label}"
                     ),
                     new_device.id,
                 )

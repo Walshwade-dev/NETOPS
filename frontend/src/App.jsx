@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import Ops201TriagePage from "./components/Ops201TriagePage";
 
 const API_URL = import.meta.env.VITE_API_URL || "/api";
 const WS_URL =
@@ -236,6 +237,17 @@ function App() {
   const [consoleRunning, setConsoleRunning] = useState(false);
   const [inspectingDeviceId, setInspectingDeviceId] = useState(null);
   const [inspectedHostData, setInspectedHostData] = useState(null);
+  const [watchdogEnabled, setWatchdogEnabled] = useState(true);
+  const [localSubnets, setLocalSubnets] = useState([]);
+  const [customScanCidr, setCustomScanCidr] = useState("");
+  const [scannerCategoryFilter, setScannerCategoryFilter] = useState("all");
+  const [troubleshootModalDevice, setTroubleshootModalDevice] = useState(null);
+  const [troubleshootData, setTroubleshootData] = useState(null);
+  const [troubleshootLoading, setTroubleshootLoading] = useState(false);
+  const [troubleshootApplying, setTroubleshootApplying] = useState(false);
+  const [cveModalDevice, setCveModalDevice] = useState(null);
+  const [cveData, setCveData] = useState(null);
+  const [cveLoading, setCveLoading] = useState(false);
   const [terminalLines, setTerminalLines] = useState([
     {
       ts: new Date().toLocaleTimeString(),
@@ -421,6 +433,9 @@ function App() {
       .then((data) => {
         if (data) {
           setNetworkInfo(data);
+          if (!customScanCidr && data.network) {
+            setCustomScanCidr(data.network);
+          }
           appendTerminal(
             `[INTERFACE] Auto-detected OS=${data.os} dev=${data.interface || "auto"} ip=${data.local_ip} mac=${data.local_mac} gw=${data.gateway_ip || "n/a"} subnet=${data.network}`,
             "dim"
@@ -428,21 +443,34 @@ function App() {
         }
       })
       .catch(() => {});
+
+    fetch(`${API_URL}/discovery/local-subnets`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.interfaces)) {
+          setLocalSubnets(data.interfaces);
+        }
+      })
+      .catch(() => {});
   };
 
-  const discoverLiveLan = async () => {
+  const discoverLiveLan = async (targetNetwork = "auto") => {
+    const netParam =
+      typeof targetNetwork === "string" && targetNetwork.trim()
+        ? targetNetwork.trim()
+        : "auto";
     setLiveDiscoveryLoading(true);
     setLiveDiscoveryBanner(null);
     setTerminalOpen(true);
     appendTerminal(
-      `$ POST /discovery/scan {"network": "auto"} — probing active subnet ${networkInfo?.network || ""}...`,
+      `$ POST /discovery/scan {"network": "${netParam}"} — probing active subnet ${netParam === "auto" ? networkInfo?.network || "" : netParam}...`,
       "cmd"
     );
     try {
       const response = await fetch(`${API_URL}/discovery/scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ network: "auto" }),
+        body: JSON.stringify({ network: netParam }),
       });
       if (!response.ok) throw new Error(`Discovery failed (${response.status})`);
       const data = await response.json();
@@ -452,7 +480,7 @@ function App() {
       }
       await loadDevices();
       await loadEvents();
-      await loadNetworkInfo();
+      loadNetworkInfo();
       setTimeout(() => setLiveDiscoveryBanner(null), 8000);
     } catch (err) {
       console.error("Live LAN discovery error:", err);
@@ -902,6 +930,29 @@ function App() {
     loadEvents();
   }, [eventTypeFilter, eventLimit, eventOffset]);
 
+  // Background 30-second LAN Presence & IDS Watchdog
+  useEffect(() => {
+    if (!watchdogEnabled) return;
+
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_URL}/discovery/scan`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ network: "auto" }),
+        });
+        if (res.ok) {
+          await loadDevices();
+          await loadEvents();
+        }
+      } catch {
+        // Silent background watchdog retry on next cycle
+      }
+    }, 30000);
+
+    return () => clearInterval(timer);
+  }, [watchdogEnabled]);
+
   useEffect(() => {
     let socket;
     let reconnectTimer;
@@ -951,7 +1002,10 @@ function App() {
               );
             }
 
-            if (event.event_type === "new_device") {
+            if (
+              event.event_type === "new_device" ||
+              event.event_type === "device_reconnected"
+            ) {
               setNewDeviceAlert(event);
               setHighlightedDeviceId(event.device_id);
               loadDevices();
@@ -959,6 +1013,8 @@ function App() {
                 setNewDeviceAlert(null);
                 setHighlightedDeviceId(null);
               }, 8000);
+            } else if (event.event_type === "device_disconnected") {
+              loadDevices();
             }
           } catch (error) {
             console.error("WebSocket event error:", error);
@@ -3550,6 +3606,8 @@ function App() {
           />
         </div>
 
+        {renderTopologyPanel()}
+
         <div className="panel">
           <div className="panel-header">
             <div>
@@ -4350,14 +4408,441 @@ function App() {
     );
   };
 
+  const renderTopologyPanel = () => {
+    const gwIp = networkInfo?.gateway_ip || "192.168.8.1";
+    const gatewayDev =
+      liveDevices.find(
+        (d) =>
+          d.ip_address === gwIp ||
+          d.ip_address === "127.0.2.1" ||
+          (d.hostname && d.hostname.toUpperCase().includes("ISP-EDGE"))
+      ) || null;
+    const firewallDev =
+      liveDevices.find(
+        (d) =>
+          d.ip_address === "127.0.2.10" ||
+          (d.hostname && d.hostname.toUpperCase().includes("SOPHOS"))
+      ) || null;
+    const switchDev =
+      liveDevices.find(
+        (d) =>
+          d.ip_address === "127.0.2.2" ||
+          (d.hostname && d.hostname.toUpperCase().includes("SW-CORE"))
+      ) || null;
+
+    const infraIds = new Set(
+      [gatewayDev?.id, firewallDev?.id, switchDev?.id].filter(Boolean)
+    );
+    const endpointDevices = liveDevices.filter((d) => !infraIds.has(d.id));
+
+    const vlanLanes = [
+      {
+        vlan: 20,
+        title: "VLAN 20 • Workstations",
+        subtitle: "Corporate Computers & Sensors",
+        devices: endpointDevices.filter((d) => Number(d.vlan_id) === 20),
+        quarantine: false,
+      },
+      {
+        vlan: 30,
+        title: "VLAN 30 • CCTV Surveillance",
+        subtitle: "PoE IP Cameras & NVRs",
+        devices: endpointDevices.filter((d) => Number(d.vlan_id) === 30),
+        quarantine: false,
+      },
+      {
+        vlan: 40,
+        title: "VLAN 40 • Network Printers",
+        subtitle: "JetDirect Print Appliances",
+        devices: endpointDevices.filter((d) => Number(d.vlan_id) === 40),
+        quarantine: false,
+      },
+      {
+        vlan: 90,
+        title: "VLAN 90 • Quarantine",
+        subtitle: "Unverified / Isolated Endpoints",
+        devices: endpointDevices.filter(
+          (d) => Number(d.vlan_id || 90) === 90
+        ),
+        quarantine: true,
+      },
+    ];
+
+    return (
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <div className="panel-title">
+              <Icon name="vlan" size={15} />
+              Live 4-Tier Enterprise Network Topology (ISP → Firewall → Managed 802.1Q Switch → Endpoints)
+            </div>
+            <div className="panel-subtitle">
+              Real-time physical &amp; logical wiring across {networkInfo?.interface || "wlp1s0"} ({networkInfo?.network || "LAN"}){simulationDevicesCount > 0 ? " + Virtual Lab (127.0.2.0/24)" : ""}. Click any node to Inspect or switch VLAN.
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <span className="settings-status">
+              <span className="status-dot online" />
+              {liveDevices.length} Live Nodes
+            </span>
+          </div>
+        </div>
+
+        <div style={{ padding: "18px 20px", display: "grid", gap: "14px" }}>
+          {/* Tier 1 -> Tier 2 -> Tier 3 Core Spine */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: "12px",
+            }}
+          >
+            {/* Tier 1: ISP Edge Gateway */}
+            <div
+              style={{
+                padding: "12px 14px",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-default)",
+                borderRadius: "var(--radius-md)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "10px",
+              }}
+            >
+              <div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: "10px",
+                    color: "var(--text-dim)",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  TIER 1 • WAN / ISP GATEWAY
+                </div>
+                <div style={{ fontWeight: 700, fontSize: "13.5px", marginTop: "2px" }}>
+                  {gatewayDev?.hostname || "ISP Gateway Router"}
+                </div>
+                <div className="device-secondary">
+                  {gatewayDev?.ip_address || gwIp} •{" "}
+                  {gatewayDev?.mac_address || "Uplink"}
+                </div>
+              </div>
+              {gatewayDev && (
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => inspectDevice(gatewayDev)}
+                  disabled={inspectingDeviceId === gatewayDev.id}
+                >
+                  Inspect
+                </button>
+              )}
+            </div>
+
+            {/* Tier 2: Firewall & IDS Sensor */}
+            <div
+              style={{
+                padding: "12px 14px",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-default)",
+                borderRadius: "var(--radius-md)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "10px",
+              }}
+            >
+              <div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: "10px",
+                    color: "var(--text-dim)",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  TIER 2 • PERIMETER FIREWALL &amp; IDS
+                </div>
+                <div style={{ fontWeight: 700, fontSize: "13.5px", marginTop: "2px" }}>
+                  {firewallDev
+                    ? `${firewallDev.hostname} (SFOS :4444)`
+                    : `NETOPS IDS Sensor & Quarantine`}
+                </div>
+                <div className="device-secondary">
+                  {firewallDev
+                    ? `${firewallDev.ip_address} • ${quarantinedDevices} Isolated`
+                    : `${networkInfo?.local_ip || "Sensor"} • Canary TCP :${networkInfo?.canary_port || 8899}`}
+                </div>
+              </div>
+              {firewallDev && (
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => inspectDevice(firewallDev)}
+                  disabled={inspectingDeviceId === firewallDev.id}
+                >
+                  Inspect
+                </button>
+              )}
+            </div>
+
+            {/* Tier 3: Managed 802.1Q Core Switch */}
+            <div
+              style={{
+                padding: "12px 14px",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-default)",
+                borderRadius: "var(--radius-md)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "10px",
+              }}
+            >
+              <div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: "10px",
+                    color: "var(--text-dim)",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  TIER 3 • 802.1Q MANAGED SWITCH
+                </div>
+                <div style={{ fontWeight: 700, fontSize: "13.5px", marginTop: "2px" }}>
+                  {switchDev
+                    ? switchDev.hostname
+                    : `GW-${gwIp} (L2 Switch Matrix)`}
+                </div>
+                <div className="device-secondary">
+                  {switchDev
+                    ? `${switchDev.ip_address} • Trunk VLAN 20/30/40/90`
+                    : `Interface ${networkInfo?.interface || "wlp1s0"} • VLAN 20/30/40/90`}
+                </div>
+              </div>
+              {switchDev && (
+                <button
+                  type="button"
+                  className="secondary-button small"
+                  onClick={() => inspectDevice(switchDev)}
+                  disabled={inspectingDeviceId === switchDev.id}
+                >
+                  Inspect
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Tier 4: 802.1Q VLAN Trunk Lanes & Connected Endpoints */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+              gap: "12px",
+            }}
+          >
+            {vlanLanes.map((lane) => (
+              <div
+                key={lane.vlan}
+                style={{
+                  background: "var(--bg-input)",
+                  border: `1px solid ${
+                    lane.quarantine
+                      ? "var(--status-danger-border)"
+                      : "var(--border-subtle)"
+                  }`,
+                  borderRadius: "var(--radius-md)",
+                  padding: "12px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    borderBottom: "1px solid var(--border-subtle)",
+                    paddingBottom: "8px",
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: "12.5px",
+                        color: lane.quarantine
+                          ? "var(--status-danger-text)"
+                          : "var(--text-primary)",
+                      }}
+                    >
+                      {lane.title}
+                    </div>
+                    <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                      {lane.subtitle}
+                    </div>
+                  </div>
+                  <span
+                    className={`vlan-badge ${lane.quarantine ? "quarantine" : ""}`}
+                  >
+                    {lane.devices.length}
+                  </span>
+                </div>
+
+                {lane.devices.length === 0 ? (
+                  <div
+                    style={{
+                      fontSize: "11.5px",
+                      color: "var(--text-dim)",
+                      padding: "10px 4px",
+                      textAlign: "center",
+                    }}
+                  >
+                    No live hosts on VLAN {lane.vlan}
+                  </div>
+                ) : (
+                  lane.devices.map((dev) => (
+                    <div
+                      key={dev.id}
+                      style={{
+                        padding: "9px 10px",
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        borderRadius: "var(--radius-sm)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "5px",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "6px",
+                        }}
+                      >
+                        <strong style={{ fontSize: "12.5px" }}>
+                          {dev.hostname || "Unknown Host"}
+                        </strong>
+                        <span
+                          className={`status-badge ${
+                            dev.enforcement_status === "allowed"
+                              ? "allowed"
+                              : "blocked"
+                          }`}
+                          style={{ fontSize: "10px", padding: "1px 6px" }}
+                        >
+                          {dev.enforcement_status === "allowed"
+                            ? "WAN ON"
+                            : "ISOLATED"}
+                        </span>
+                      </div>
+                      <div className="mono" style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                        {dev.ip_address || "—"} • {dev.switch_port || "wlp1s0"}
+                      </div>
+                      <div style={{ display: "flex", gap: "5px", marginTop: "2px" }}>
+                        <button
+                          type="button"
+                          className="secondary-button small"
+                          style={{ minHeight: "22px", padding: "0 7px", fontSize: "10.5px" }}
+                          onClick={() => inspectDevice(dev)}
+                          disabled={inspectingDeviceId === dev.id}
+                        >
+                          {inspectingDeviceId === dev.id ? "..." : "Inspect"}
+                        </button>
+                        {lane.vlan !== 90 ? (
+                          <button
+                            type="button"
+                            className="reject-button small"
+                            style={{ minHeight: "22px", padding: "0 7px", fontSize: "10.5px" }}
+                            onClick={() => deviceAction(dev.id, "vlan", 90)}
+                          >
+                            Quarantine
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="approve-button small"
+                            style={{ minHeight: "22px", padding: "0 7px", fontSize: "10.5px" }}
+                            onClick={() => deviceAction(dev.id, "automate-vlan")}
+                          >
+                            Auto VLAN
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderTopologyPage = () => (
+    <div className="page">
+      <div className="page-header">
+        <div>
+          <div className="page-title">Enterprise Network Topology</div>
+          <div className="page-description">
+            Live L2/L3 physical and 802.1Q logical topology from ISP Edge Gateway
+            through Firewall and Managed Switch to every connected endpoint.
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            className="primary-button"
+            type="button"
+            onClick={discoverLiveLan}
+            disabled={liveDiscoveryLoading}
+          >
+            <Icon name="refresh" size={14} />
+            {liveDiscoveryLoading ? "Scanning..." : "Scan Live LAN"}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={toggleSimulationMode}
+            disabled={simSeedLoading}
+          >
+            <Icon name="beaker" size={14} />
+            {simulationDevicesCount > 0
+              ? `Stop Virtual Lab (${simulationDevicesCount} VMs)`
+              : "Boot Virtual Enterprise Lab (7 VMs)"}
+          </button>
+        </div>
+      </div>
+      {renderTopologyPanel()}
+    </div>
+  );
+
   const renderPage = () => {
     switch (activePage) {
+      case "topology":
+        return renderTopologyPage();
       case "devices":
         return renderDevicesPage();
       case "history":
         return renderHistoryPage();
       case "events":
         return renderEventsPage();
+      case "triage":
+        return (
+          <Ops201TriagePage
+            apiUrl={API_URL}
+            devices={liveDevices}
+            gatewayIp={networkInfo?.gateway_ip}
+            onTriageComplete={() => fetchEvents()}
+          />
+        );
       case "access":
         return renderAccessPage();
       case "endpoint-updates":
@@ -5007,6 +5492,14 @@ function App() {
           />
 
           <NavItem
+            icon={<Icon name="vlan" size={16} />}
+            label="Network Topology"
+            badge={liveDevices.length}
+            active={activePage === "topology"}
+            onClick={() => setActivePage("topology")}
+          />
+
+          <NavItem
             icon={<Icon name="devices" size={16} />}
             label="Live Devices"
             badge={totalDevices}
@@ -5033,6 +5526,14 @@ function App() {
             label="Events"
             active={activePage === "events"}
             onClick={() => setActivePage("events")}
+          />
+
+          <NavItem
+            icon={<Icon name="alert" size={16} />}
+            label="AI Incident Triage"
+            badge="OPS-201"
+            active={activePage === "triage"}
+            onClick={() => setActivePage("triage")}
           />
 
           <NavItem
@@ -5156,6 +5657,27 @@ function App() {
                 : simulationDevicesCount > 0
                   ? `Virtual Lab: ON (${simulationDevicesCount} VMs)`
                   : "Virtual Lab: OFF (Live LAN)"}
+            </button>
+
+            <button
+              type="button"
+              className={
+                watchdogEnabled
+                  ? "approve-button small"
+                  : "secondary-button small"
+              }
+              onClick={() => {
+                const next = !watchdogEnabled;
+                setWatchdogEnabled(next);
+                appendTerminal(
+                  `[WATCHDOG] Background 30s LAN Presence & IDS Watchdog turned ${next ? "ON" : "OFF"}.`,
+                  next ? "success" : "info"
+                );
+              }}
+              title="Background 30-second LAN Watchdog: Automatically sweeps the active router subnet to detect newly joined devices and move disconnected devices to Connection History."
+            >
+              <Icon name="clock" size={13} />
+              {watchdogEnabled ? "Watchdog: ON (30s)" : "Watchdog: OFF"}
             </button>
 
             <button
@@ -5823,9 +6345,11 @@ function NavItem({ icon, label, badge, badgeTone, active, onClick }) {
 function getPageTitle(page) {
   const titles = {
     dashboard: "Network Operations Dashboard",
+    topology: "Live Enterprise Network Topology",
     devices: "Live Connected Devices & NAC",
     history: "Device Connection History",
     events: "Security & Network Audit Log",
+    triage: "OPS-201 Autonomous Incident Triage",
     access: "Access Control & Quarantine",
     "endpoint-updates": "Endpoint Patch Management",
     vlans: "Cisco 802.1Q VLAN Automation",
